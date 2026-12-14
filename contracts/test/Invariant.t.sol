@@ -40,7 +40,7 @@ contract Handler is Test {
                 sqrtPriceLimitX96: zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1
             }),
             PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
-            ""
+            abi.encode(address(this))
         ) {} catch {}
     }
 

@@ -15,6 +15,7 @@ import {BalanceDeltaLibrary} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {Currency, CurrencyLibrary} from "@uniswap/v4-core/src/types/Currency.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import {IUnlockCallback} from "@uniswap/v4-core/src/interfaces/callback/IUnlockCallback.sol";
+import {IMsgSender} from "@uniswap/v4-periphery/src/interfaces/IMsgSender.sol";
 
 contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     using PoolIdLibrary for PoolKey;
@@ -24,7 +25,19 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     uint256 public nextReceiptId;
     mapping(uint256 receiptId => Receipt) public receipts;
     mapping(address currency => uint256 amount) public escrowed;
-    mapping(PoolId poolId => Observation) public observations;
+    /// Observations kept per pool, at most one per second. Must exceed
+    /// Params.EXPIRY_SECONDS, so the history a receipt is judged on survives
+    /// for as long as the receipt can still be refunded. Here rather than in
+    /// Params because an array length has to be a constant of this contract.
+    uint256 public constant OBSERVATION_CARDINALITY = 1024;
+
+    /// Each pool's price history, one entry per second it traded in, oldest
+    /// overwritten first. Settlement reads the cumulative tick at the exact
+    /// moment a receipt's window closed, which is usually in the past.
+    mapping(PoolId poolId => Observation[OBSERVATION_CARDINALITY]) internal history;
+    /// Total observations ever written for a pool. The newest sits at
+    /// `(count - 1) % OBSERVATION_CARDINALITY`.
+    mapping(PoolId poolId => uint256 count) public observationCount;
     mapping(PoolId poolId => PoolKey) public poolKeys;
 
     address public owner;
@@ -33,8 +46,15 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     /// per currency because the escrow lands in whichever token was unspecified,
     /// and 1e6 of USDC is nothing like 1e6 of WETH
     mapping(address currency => uint128 minimum) public minEscrow;
+    /// Routers that report the trader through IMsgSender.msgSender(), such as
+    /// the v4 periphery's V4Router and the Universal Router. Only these may
+    /// swap without naming the beneficiary in hookData, because for any other
+    /// contract nothing on chain says who the trader is.
+    mapping(address router => bool trusted) public trustedRouters;
 
     error InvalidHookData();
+    error MissingBeneficiary();
+    error InvalidBeneficiary();
     error AlreadySettled();
     error WindowNotElapsed();
     error Unauthorized();
@@ -81,6 +101,11 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
         minEscrow[currency] = minimum;
     }
 
+    function setTrustedRouter(address router, bool trusted) external onlyOwner {
+        trustedRouters[router] = trusted;
+        emit TrustedRouterSet(router, trusted);
+    }
+
     function getHookPermissions() public pure override returns (Hooks.Permissions memory) {
         return Hooks.Permissions({
             beforeInitialize: false,
@@ -113,9 +138,7 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
         private
         returns (uint256 feeAmount)
     {
-        address beneficiary = sender;
-        if (hookData.length == 32) beneficiary = abi.decode(hookData, (address));
-        else if (hookData.length != 0) revert InvalidHookData();
+        if (hookData.length != 0 && hookData.length != 32) revert InvalidHookData();
 
         (Currency feeCurrency, uint128 swapAmount) = _unspecifiedAmount(key, params, delta);
         feeAmount = uint256(swapAmount) * Params.ESCROW_FEE_BPS / 10_000;
@@ -124,6 +147,9 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
         // receipt at all
         if (paused || feeAmount < minEscrow[Currency.unwrap(feeCurrency)]) return 0;
 
+        // resolved only once there is a deposit to refund, so a paused hook
+        // never blocks a swap over its hookData
+        address beneficiary = _beneficiary(sender, hookData);
         PoolId id = key.toId();
         if (poolKeys[id].tickSpacing == 0) poolKeys[id] = key;
         (, int24 tickPost,,) = poolManager.getSlot0(id);
@@ -152,24 +178,85 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
         }
     }
 
+    /// Who gets the refund. `sender` is whichever contract called the
+    /// PoolManager, which for nearly every trade is a shared router, so it is
+    /// never used directly: a refund sent there would sit in the router.
+    /// The trader is named in hookData, or reported by a router the owner has
+    /// trusted to do so. Anything else reverts rather than guess.
+    function _beneficiary(address sender, bytes calldata hookData) private view returns (address beneficiary) {
+        if (hookData.length == 32) beneficiary = abi.decode(hookData, (address));
+        else if (trustedRouters[sender]) beneficiary = IMsgSender(sender).msgSender();
+        else revert MissingBeneficiary();
+
+        if (beneficiary == address(0)) revert InvalidBeneficiary();
+    }
+
     /// Advance the pool's cumulative tick to now, then record the new tick.
     /// Same shape as the v3 oracle: cumulative carries the *previous* tick over
     /// the time it was live, so a single block cannot move the average.
+    /// Swaps in the same second share one entry, since no time passed between
+    /// them; that caps the history at one entry per second.
     function _observe(PoolId id, int24 tickPost) internal returns (int56 cumulative) {
-        Observation memory obs = observations[id];
-        cumulative = obs.tickCumulative;
-        if (obs.timestamp != 0) {
-            cumulative += int56(obs.lastTick) * int56(uint56(block.timestamp - obs.timestamp));
+        uint256 count = observationCount[id];
+        if (count != 0) {
+            uint256 slot = (count - 1) % OBSERVATION_CARDINALITY;
+            Observation memory last = history[id][slot];
+            if (last.timestamp == block.timestamp) {
+                history[id][slot].lastTick = tickPost;
+                return last.tickCumulative;
+            }
+            cumulative = _extend(last, block.timestamp);
         }
-        observations[id] =
+        history[id][count % OBSERVATION_CARDINALITY] =
             Observation({timestamp: uint64(block.timestamp), lastTick: tickPost, tickCumulative: cumulative});
+        observationCount[id] = count + 1;
+    }
+
+    /// The most recent observation, in the shape the old single-slot getter had.
+    function observations(PoolId id) external view returns (uint64 timestamp, int24 lastTick, int56 tickCumulative) {
+        uint256 count = observationCount[id];
+        if (count == 0) return (0, 0, 0);
+        Observation memory obs = history[id][(count - 1) % OBSERVATION_CARDINALITY];
+        return (obs.timestamp, obs.lastTick, obs.tickCumulative);
     }
 
     /// Cumulative tick brought forward to the current timestamp.
-    function currentTickCumulative(PoolId id) public view returns (int56) {
-        Observation memory obs = observations[id];
-        if (obs.timestamp == 0) return 0;
-        return obs.tickCumulative + int56(obs.lastTick) * int56(uint56(block.timestamp - obs.timestamp));
+    function currentTickCumulative(PoolId id) public view returns (int56 cumulative) {
+        (cumulative,) = cumulativeAt(id, block.timestamp);
+    }
+
+    /// Cumulative tick as it stood at `target`, which must not be in the
+    /// future. `available` is false when the pool has no history that far
+    /// back, either because it never traded before `target` or because the
+    /// entry has been overwritten. The buffer holds more seconds than a
+    /// receipt can live, so that never happens to a receipt that has not
+    /// expired.
+    function cumulativeAt(PoolId id, uint256 target) public view returns (int56 cumulative, bool available) {
+        uint256 count = observationCount[id];
+        if (count == 0) return (0, false);
+
+        uint256 newest = count - 1;
+        Observation memory obs = history[id][newest % OBSERVATION_CARDINALITY];
+        if (obs.timestamp <= target) return (_extend(obs, target), true);
+
+        uint256 oldest = count > OBSERVATION_CARDINALITY ? count - OBSERVATION_CARDINALITY : 0;
+        obs = history[id][oldest % OBSERVATION_CARDINALITY];
+        if (obs.timestamp > target) return (0, false);
+
+        // entries are in time order: find the last one at or before target.
+        // lo always satisfies timestamp <= target, hi never does
+        uint256 lo = oldest;
+        uint256 hi = newest;
+        while (hi - lo > 1) {
+            uint256 mid = (lo + hi) / 2;
+            if (history[id][mid % OBSERVATION_CARDINALITY].timestamp <= target) lo = mid;
+            else hi = mid;
+        }
+        return (_extend(history[id][lo % OBSERVATION_CARDINALITY], target), true);
+    }
+
+    function _extend(Observation memory obs, uint256 target) private pure returns (int56) {
+        return obs.tickCumulative + int56(obs.lastTick) * int56(uint56(target - obs.timestamp));
     }
 
     function _recordReceipt(Receipt memory receipt, uint128 amount0, uint128 amount1)
@@ -191,16 +278,28 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     }
 
 
-    /// Drift since the swap, in ticks. One tick is 1.0001x, so a tick is within
-    /// a rounding error of a basis point at the sizes we threshold on.
+    /// Drift across the settlement window, in ticks. One tick is 1.0001x, so a
+    /// tick is within a rounding error of a basis point at the sizes we
+    /// threshold on.
+    ///
+    /// The average runs over exactly the window and then stops, however late
+    /// settle is called. If it ran on to the moment of settlement, whoever
+    /// settles could wait for a moment when the average happened to look
+    /// benign. While the window is still open this returns the drift so far.
+    ///
+    /// Returns zero drift if the history has been overwritten, which only
+    /// happens long after expiry, when the verdict no longer depends on drift.
     function driftOf(uint256 receiptId) public view returns (int256 drift, bool ready) {
         Receipt memory r = receipts[receiptId];
         uint256 elapsed = block.timestamp - r.swapTimestamp;
         ready = elapsed >= Params.SETTLEMENT_WINDOW_SECONDS;
-        if (elapsed == 0) return (0, ready);
+        uint256 span = ready ? Params.SETTLEMENT_WINDOW_SECONDS : elapsed;
+        if (span == 0) return (0, ready);
 
-        int256 mean = (int256(currentTickCumulative(PoolId.wrap(r.poolId))) - int256(r.tickCumulative))
-            / int256(elapsed);
+        (int56 closing, bool available) = cumulativeAt(PoolId.wrap(r.poolId), r.swapTimestamp + span);
+        if (!available) return (0, ready);
+
+        int256 mean = (int256(closing) - int256(r.tickCumulative)) / int256(span);
         // acquiring token1 pays off when token1 gets scarcer per token0, ie tick falls
         drift = r.zeroForOne ? int256(r.tickPost) - mean : mean - int256(r.tickPost);
     }

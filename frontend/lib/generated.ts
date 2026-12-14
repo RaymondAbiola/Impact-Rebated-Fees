@@ -55,6 +55,19 @@ export const hookAbi = [
   },
   {
     "type": "function",
+    "name": "OBSERVATION_CARDINALITY",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "afterAddLiquidity",
     "inputs": [
       {
@@ -842,6 +855,35 @@ export const hookAbi = [
   },
   {
     "type": "function",
+    "name": "cumulativeAt",
+    "inputs": [
+      {
+        "name": "id",
+        "type": "bytes32",
+        "internalType": "PoolId"
+      },
+      {
+        "name": "target",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "cumulative",
+        "type": "int56",
+        "internalType": "int56"
+      },
+      {
+        "name": "available",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "currentTickCumulative",
     "inputs": [
       {
@@ -852,7 +894,7 @@ export const hookAbi = [
     ],
     "outputs": [
       {
-        "name": "",
+        "name": "cumulative",
         "type": "int56",
         "internalType": "int56"
       }
@@ -1021,10 +1063,29 @@ export const hookAbi = [
   },
   {
     "type": "function",
-    "name": "observations",
+    "name": "observationCount",
     "inputs": [
       {
         "name": "poolId",
+        "type": "bytes32",
+        "internalType": "PoolId"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "count",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "observations",
+    "inputs": [
+      {
+        "name": "id",
         "type": "bytes32",
         "internalType": "PoolId"
       }
@@ -1250,6 +1311,24 @@ export const hookAbi = [
   },
   {
     "type": "function",
+    "name": "setTrustedRouter",
+    "inputs": [
+      {
+        "name": "router",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "trusted",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "settle",
     "inputs": [
       {
@@ -1273,6 +1352,25 @@ export const hookAbi = [
     ],
     "outputs": [],
     "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "trustedRouters",
+    "inputs": [
+      {
+        "name": "router",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "trusted",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
   },
   {
     "type": "function",
@@ -1429,6 +1527,25 @@ export const hookAbi = [
     "anonymous": false
   },
   {
+    "type": "event",
+    "name": "TrustedRouterSet",
+    "inputs": [
+      {
+        "name": "router",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "trusted",
+        "type": "bool",
+        "indexed": false,
+        "internalType": "bool"
+      }
+    ],
+    "anonymous": false
+  },
+  {
     "type": "error",
     "name": "AlreadySettled",
     "inputs": []
@@ -1440,7 +1557,17 @@ export const hookAbi = [
   },
   {
     "type": "error",
+    "name": "InvalidBeneficiary",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "InvalidHookData",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "MissingBeneficiary",
     "inputs": []
   },
   {

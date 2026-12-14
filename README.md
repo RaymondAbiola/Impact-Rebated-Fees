@@ -36,9 +36,10 @@ price, and a bookmark into a running total of price multiplied by time.
 Every trader is charged identically here. The hook cannot know who is informed,
 because the next sixty seconds have not happened yet.
 
-**At settlement.** Anyone can call `settle()`. The hook reads the running total
-again, subtracts the bookmark, and divides by elapsed time to get the average
-price across the window. If the price kept drifting the way the trade was
+**At settlement.** Anyone can call `settle()`. The hook looks up the running
+total as it stood when the sixty seconds ended, subtracts the bookmark, and
+divides by sixty to get the average price across the window. Settling later
+does not change the answer, so nobody can wait for a better moment. If the price kept drifting the way the trade was
 positioned by more than 20 ticks, the escrow is donated to the liquidity
 providers. Otherwise it goes back to the trader.
 

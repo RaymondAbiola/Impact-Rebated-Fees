@@ -69,7 +69,7 @@ contract AdminTest is Test {
                 sqrtPriceLimitX96: zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1
             }),
             PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
-            ""
+            abi.encode(address(this))
         );
     }
 
@@ -81,6 +81,19 @@ contract AdminTest is Test {
         vm.prank(STRANGER);
         vm.expectRevert(ImpactRebatedFees.Unauthorized.selector);
         hook.setPaused(true);
+    }
+
+    function test_strangerCannotTrustARouter() public {
+        vm.prank(STRANGER);
+        vm.expectRevert(ImpactRebatedFees.Unauthorized.selector);
+        hook.setTrustedRouter(STRANGER, true);
+    }
+
+    function test_ownerTrustsAndUntrustsARouter() public {
+        hook.setTrustedRouter(address(swapRouter), true);
+        assertTrue(hook.trustedRouters(address(swapRouter)));
+        hook.setTrustedRouter(address(swapRouter), false);
+        assertFalse(hook.trustedRouters(address(swapRouter)));
     }
 
     function test_strangerCannotSetMinEscrow() public {

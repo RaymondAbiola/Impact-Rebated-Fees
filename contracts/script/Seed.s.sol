@@ -41,7 +41,8 @@ contract Seed is Script {
                 sqrtPriceLimitX96: zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1
             }),
             PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
-            ""
+            // the hook refunds whoever hookData names, never the router
+            abi.encode(msg.sender)
         );
     }
 

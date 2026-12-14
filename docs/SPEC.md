@@ -57,6 +57,13 @@ was positioned for, by more than the threshold.
 `P_after` is a time-weighted average across the settlement window rather than a
 spot reading, so a single-block price push cannot move it.
 
+The window is fixed: exactly `K` seconds from the swap, however late `settle()`
+is called. The hook keeps a ring buffer of observations per pool (at most one per
+second, 1024 entries, more than `EXPIRY` seconds) and reads the cumulative tick
+as it stood when the window closed. An average that ran on until settlement
+would let whoever settles, the trader included, wait for a moment when it
+happened to read benign.
+
 ### Implementation note
 
 Compare as a ratio using full-precision `mulDiv` rather than converting to log
@@ -134,9 +141,14 @@ the null (+1.79 percentage points). The complete distributions are in
 `analysis/out/gate.json`; this is evidence of a weak but positive direction
 signal, not a claim of exact informed-trader labeling.
 
-- **Beneficiary.** Swaps arrive through routers, so `msg.sender` is not the
-  trader. The intended recipient is passed through `hookData`, with a fallback
-  to `msg.sender` when absent.
+- **Beneficiary.** Swaps arrive through routers, so the swap's `sender` is
+  the router, not the trader, and is never used as the refund address. The
+  refund goes to the address in a 32-byte `hookData`. With no `hookData`, a
+  router the owner has marked trusted (`setTrustedRouter`) is asked for the
+  trader through `IMsgSender.msgSender()`, which the v4 periphery routers
+  implement. Any other swap that would take a deposit reverts with
+  `MissingBeneficiary`, and a zero address reverts with `InvalidBeneficiary`.
+  A paused hook takes no deposit and needs no beneficiary.
 - **Settlement gas.** Paid by a bounty from the escrow, with batch settlement to
   amortise it.
 - **Manipulation.** Farming refunds means moving the pool's average price across

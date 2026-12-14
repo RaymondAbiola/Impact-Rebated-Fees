@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useAccount, useReadContract, useReadContracts } from "wagmi";
-import { EXPLORER, useSwap } from "@/lib/useSwap";
+import { EXPLORER, beneficiaryData, useSwap } from "@/lib/useSwap";
 import { addresses, erc20Abi, poolKey } from "@/lib/generated";
 import { QUOTER, quoterAbi } from "@/lib/quoter";
 import { ESCROW_FEE_BPS, SETTLEMENT_WINDOW_SECONDS } from "@/lib/hooks";
@@ -10,6 +10,8 @@ import { fmtUnits, parseUnits, short } from "@/lib/format";
 import { Label, Well } from "./ui";
 
 const POOL_FEE_BPS = poolKey.fee / 100;
+// any non-zero address quotes the same output; used before a wallet connects
+const QUOTE_PLACEHOLDER = "0x000000000000000000000000000000000000dEaD";
 
 export function SwapCard() {
   const { address, isConnected } = useAccount();
@@ -36,7 +38,9 @@ export function SwapCard() {
     address: QUOTER,
     abi: quoterAbi,
     functionName: "quoteExactInputSingle",
-    args: [{ poolKey, zeroForOne, exactAmount: parsed, hookData: "0x" }],
+    // the hook reverts on a swap that names no beneficiary, and the quoter
+    // simulates the real swap, so the quote has to name one too
+    args: [{ poolKey, zeroForOne, exactAmount: parsed, hookData: beneficiaryData(address ?? QUOTE_PLACEHOLDER) }],
     query: { enabled: parsed > 0n, refetchInterval: 12_000 },
   });
 
