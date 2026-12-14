@@ -33,6 +33,8 @@ interface IImpactRebatedFees {
         bool zeroForOne
     );
 
+    event TrustedRouterSet(address indexed router, bool trusted);
+
     event HookFeeEscrowed(address indexed currency, uint256 amount, uint256 indexed receiptId);
 
     event ReceiptSettled(

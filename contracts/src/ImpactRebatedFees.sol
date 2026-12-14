@@ -15,6 +15,7 @@ import {BalanceDeltaLibrary} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {Currency, CurrencyLibrary} from "@uniswap/v4-core/src/types/Currency.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import {IUnlockCallback} from "@uniswap/v4-core/src/interfaces/callback/IUnlockCallback.sol";
+import {IMsgSender} from "@uniswap/v4-periphery/src/interfaces/IMsgSender.sol";
 
 contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     using PoolIdLibrary for PoolKey;
@@ -33,8 +34,15 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     /// per currency because the escrow lands in whichever token was unspecified,
     /// and 1e6 of USDC is nothing like 1e6 of WETH
     mapping(address currency => uint128 minimum) public minEscrow;
+    /// Routers that report the trader through IMsgSender.msgSender(), such as
+    /// the v4 periphery's V4Router and the Universal Router. Only these may
+    /// swap without naming the beneficiary in hookData, because for any other
+    /// contract nothing on chain says who the trader is.
+    mapping(address router => bool trusted) public trustedRouters;
 
     error InvalidHookData();
+    error MissingBeneficiary();
+    error InvalidBeneficiary();
     error AlreadySettled();
     error WindowNotElapsed();
     error Unauthorized();
@@ -81,6 +89,11 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
         minEscrow[currency] = minimum;
     }
 
+    function setTrustedRouter(address router, bool trusted) external onlyOwner {
+        trustedRouters[router] = trusted;
+        emit TrustedRouterSet(router, trusted);
+    }
+
     function getHookPermissions() public pure override returns (Hooks.Permissions memory) {
         return Hooks.Permissions({
             beforeInitialize: false,
@@ -113,9 +126,7 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
         private
         returns (uint256 feeAmount)
     {
-        address beneficiary = sender;
-        if (hookData.length == 32) beneficiary = abi.decode(hookData, (address));
-        else if (hookData.length != 0) revert InvalidHookData();
+        if (hookData.length != 0 && hookData.length != 32) revert InvalidHookData();
 
         (Currency feeCurrency, uint128 swapAmount) = _unspecifiedAmount(key, params, delta);
         feeAmount = uint256(swapAmount) * Params.ESCROW_FEE_BPS / 10_000;
@@ -124,6 +135,9 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
         // receipt at all
         if (paused || feeAmount < minEscrow[Currency.unwrap(feeCurrency)]) return 0;
 
+        // resolved only once there is a deposit to refund, so a paused hook
+        // never blocks a swap over its hookData
+        address beneficiary = _beneficiary(sender, hookData);
         PoolId id = key.toId();
         if (poolKeys[id].tickSpacing == 0) poolKeys[id] = key;
         (, int24 tickPost,,) = poolManager.getSlot0(id);
@@ -150,6 +164,19 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
             escrowed[Currency.unwrap(feeCurrency)] += feeAmount;
             emit HookFeeEscrowed(Currency.unwrap(feeCurrency), feeAmount, receiptId);
         }
+    }
+
+    /// Who gets the refund. `sender` is whichever contract called the
+    /// PoolManager, which for nearly every trade is a shared router, so it is
+    /// never used directly: a refund sent there would sit in the router.
+    /// The trader is named in hookData, or reported by a router the owner has
+    /// trusted to do so. Anything else reverts rather than guess.
+    function _beneficiary(address sender, bytes calldata hookData) private view returns (address beneficiary) {
+        if (hookData.length == 32) beneficiary = abi.decode(hookData, (address));
+        else if (trustedRouters[sender]) beneficiary = IMsgSender(sender).msgSender();
+        else revert MissingBeneficiary();
+
+        if (beneficiary == address(0)) revert InvalidBeneficiary();
     }
 
     /// Advance the pool's cumulative tick to now, then record the new tick.

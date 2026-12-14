@@ -14,6 +14,11 @@ import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 import {PoolModifyLiquidityTest} from "@uniswap/v4-core/src/test/PoolModifyLiquidityTest.sol";
+import {CustomRevert} from "@uniswap/v4-core/src/libraries/CustomRevert.sol";
+import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
+import {IV4Router} from "@uniswap/v4-periphery/src/interfaces/IV4Router.sol";
+import {Actions} from "@uniswap/v4-periphery/src/libraries/Actions.sol";
+import {MockV4Router} from "@uniswap/v4-periphery/test/mocks/MockV4Router.sol";
 import {ImpactRebatedFees} from "../src/ImpactRebatedFees.sol";
 import {IImpactRebatedFees} from "../src/interfaces/IImpactRebatedFees.sol";
 import {Params} from "../src/Params.sol";
@@ -21,6 +26,9 @@ import {Params} from "../src/Params.sol";
 contract SettlementTest is Test {
     // low 14 bits must be afterSwap | afterSwapReturnsDelta
     address constant HOOK_ADDR = address(uint160(0x8888 << 144) | uint160(0x44));
+    // the refund address named in hookData, deliberately not the router and
+    // not this contract, which also pays for the swaps and collects bounties
+    address constant TRADER = address(0xA11CE);
 
     PoolManager manager;
     ImpactRebatedFees hook;
@@ -67,6 +75,10 @@ contract SettlementTest is Test {
     }
 
     function _swap(bool zeroForOne, int256 amount) internal returns (BalanceDelta) {
+        return _swapWith(zeroForOne, amount, abi.encode(TRADER));
+    }
+
+    function _swapWith(bool zeroForOne, int256 amount, bytes memory hookData) internal returns (BalanceDelta) {
         return swapRouter.swap(
             key,
             SwapParams({
@@ -75,7 +87,20 @@ contract SettlementTest is Test {
                 sqrtPriceLimitX96: zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1
             }),
             PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
-            ""
+            hookData
+        );
+    }
+
+    /// The PoolManager wraps whatever the hook reverts with.
+    function _expectHookRevert(bytes4 selector) internal {
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                CustomRevert.WrappedError.selector,
+                HOOK_ADDR,
+                IHooks.afterSwap.selector,
+                abi.encodeWithSelector(selector),
+                abi.encodeWithSelector(Hooks.HookCallFailed.selector)
+            )
         );
     }
 
@@ -105,12 +130,116 @@ contract SettlementTest is Test {
         // nothing else trades, so the tick never drifts
         vm.warp(block.timestamp + Params.SETTLEMENT_WINDOW_SECONDS + 1);
 
-        uint256 before = token1.balanceOf(address(swapRouter));
+        uint256 routerBefore = token1.balanceOf(address(swapRouter));
         hook.settle(0);
 
         uint256 bounty = uint256(escrowAmount) * Params.BOUNTY_BPS / 10_000;
-        assertEq(token1.balanceOf(address(swapRouter)) - before, escrowAmount - bounty, "refunded less bounty");
+        assertEq(token1.balanceOf(TRADER), escrowAmount - bounty, "trader refunded less bounty");
+        assertEq(token1.balanceOf(address(swapRouter)), routerBefore, "nothing stranded in the router");
         assertEq(hook.escrowed(address(token1)), 0, "escrow released");
+    }
+
+    /// Through a router that does not report the trader, refunding `sender`
+    /// would strand the deposit in the router. Refuse instead.
+    function test_swapWithoutBeneficiaryReverts() public {
+        _expectHookRevert(ImpactRebatedFees.MissingBeneficiary.selector);
+        _swapWith(true, -1 ether, "");
+    }
+
+    function test_zeroBeneficiaryReverts() public {
+        _expectHookRevert(ImpactRebatedFees.InvalidBeneficiary.selector);
+        _swapWith(true, -1 ether, abi.encode(address(0)));
+    }
+
+    function testFuzz_malformedHookDataReverts(bytes calldata junk) public {
+        vm.assume(junk.length != 0 && junk.length != 32);
+        _expectHookRevert(ImpactRebatedFees.InvalidHookData.selector);
+        _swapWith(true, -1 ether, junk);
+    }
+
+    function testFuzz_refundGoesToTheNamedBeneficiary(address beneficiary) public {
+        vm.assume(beneficiary != address(0) && beneficiary != address(this) && beneficiary != address(manager));
+        _swapWith(true, -1 ether, abi.encode(beneficiary));
+        (, address recorded,,,,,, uint128 escrowAmount,) = hook.receipts(0);
+        assertEq(recorded, beneficiary, "receipt names the beneficiary");
+
+        vm.warp(block.timestamp + Params.SETTLEMENT_WINDOW_SECONDS + 1);
+        uint256 before = token1.balanceOf(beneficiary);
+        hook.settle(0);
+        uint256 bounty = uint256(escrowAmount) * Params.BOUNTY_BPS / 10_000;
+        assertEq(token1.balanceOf(beneficiary) - before, escrowAmount - bounty, "refund reached the beneficiary");
+    }
+
+    /// A paused hook takes no deposit, so it has nothing to refund and no
+    /// reason to block a swap that names nobody.
+    function test_pausedHookDoesNotNeedABeneficiary() public {
+        hook.setPaused(true);
+        _swapWith(true, -1 ether, "");
+        assertEq(hook.nextReceiptId(), 0);
+    }
+
+    function _routerSwap(MockV4Router router, address trader, bytes memory hookData) internal {
+        _routerSwap(router, trader, hookData, bytes4(0));
+    }
+
+    function _routerSwap(MockV4Router router, address trader, bytes memory hookData, bytes4 hookError) internal {
+        bytes memory actions = abi.encodePacked(
+            uint8(Actions.SWAP_EXACT_IN_SINGLE), uint8(Actions.SETTLE_ALL), uint8(Actions.TAKE_ALL)
+        );
+        bytes[] memory params = new bytes[](3);
+        params[0] = abi.encode(
+            IV4Router.ExactInputSingleParams({
+                poolKey: key,
+                zeroForOne: true,
+                amountIn: 1 ether,
+                amountOutMinimum: 0,
+                minHopPriceX36: 0,
+                hookData: hookData
+            })
+        );
+        params[1] = abi.encode(key.currency0, type(uint256).max);
+        params[2] = abi.encode(key.currency1, uint256(0));
+
+        token0.mint(trader, 1 ether);
+        vm.startPrank(trader);
+        token0.approve(address(router), type(uint256).max);
+        if (hookError != bytes4(0)) _expectHookRevert(hookError);
+        router.executeActions(abi.encode(actions, params));
+        vm.stopPrank();
+    }
+
+    /// The v4 periphery routers report the original caller, so a pool that
+    /// trusts them stays routable without every integrator encoding hookData.
+    function test_trustedRouterReportsTheTrader() public {
+        MockV4Router router = new MockV4Router(manager);
+        hook.setTrustedRouter(address(router), true);
+
+        _routerSwap(router, TRADER, "");
+        (, address recorded,,,,,, uint128 escrowAmount,) = hook.receipts(0);
+        assertEq(recorded, TRADER, "beneficiary is the trader, not the router");
+
+        vm.warp(block.timestamp + Params.SETTLEMENT_WINDOW_SECONDS + 1);
+        uint256 before = token1.balanceOf(TRADER);
+        hook.settle(0);
+        uint256 bounty = uint256(escrowAmount) * Params.BOUNTY_BPS / 10_000;
+        assertEq(token1.balanceOf(TRADER) - before, escrowAmount - bounty, "refund reached the trader");
+        assertEq(token1.balanceOf(address(router)), 0, "nothing stranded in the router");
+    }
+
+    /// Explicit hookData wins even through a trusted router.
+    function test_hookDataOverridesTrustedRouter() public {
+        MockV4Router router = new MockV4Router(manager);
+        hook.setTrustedRouter(address(router), true);
+        address elsewhere = address(0xB0B);
+
+        _routerSwap(router, TRADER, abi.encode(elsewhere));
+        (, address recorded,,,,,,,) = hook.receipts(0);
+        assertEq(recorded, elsewhere);
+    }
+
+    function test_untrustedRouterWithoutHookDataReverts() public {
+        MockV4Router router = new MockV4Router(manager);
+        _routerSwap(router, TRADER, "", ImpactRebatedFees.MissingBeneficiary.selector);
     }
 
     function test_cannotSettleTwice() public {
@@ -134,14 +263,14 @@ contract SettlementTest is Test {
         assertTrue(ready, "window elapsed");
         assertGt(drift, int256(uint256(Params.THETA_BPS)), "drift past threshold");
 
-        uint256 traderBefore = token1.balanceOf(address(swapRouter));
+        uint256 traderBefore = token1.balanceOf(TRADER);
         uint256 keeperBefore = token1.balanceOf(address(this));
         uint256 escrowBefore = hook.escrowed(address(token1));
 
         hook.settle(0);
 
         uint256 bounty = uint256(escrowAmount) * Params.BOUNTY_BPS / 10_000;
-        assertEq(token1.balanceOf(address(swapRouter)), traderBefore, "no refund to an informed trader");
+        assertEq(token1.balanceOf(TRADER), traderBefore, "no refund to an informed trader");
         assertEq(token1.balanceOf(address(this)) - keeperBefore, bounty, "keeper paid the bounty");
         // the second swap has its own unsettled receipt, so only this one clears
         assertEq(escrowBefore - hook.escrowed(address(token1)), escrowAmount, "this receipt released");

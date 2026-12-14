@@ -12,9 +12,9 @@ const MAX_SQRT_PRICE_MINUS_ONE = 14614467034852101032872730522039888223787239703
 export type SwapStage = "idle" | "approving" | "swapping" | "done" | "error";
 
 /**
- * Without a beneficiary in hookData the hook only sees the router, and every
- * refund is sent to a contract that cannot forward it. This is the one thing
- * the app must not get wrong.
+ * The hook only sees the router, so the trader has to be named in hookData.
+ * A swap through an untrusted router without it reverts with
+ * MissingBeneficiary rather than refunding a contract that cannot forward it.
  */
 export function beneficiaryData(account: `0x${string}`) {
   return encodeAbiParameters([{ type: "address" }], [account]);
