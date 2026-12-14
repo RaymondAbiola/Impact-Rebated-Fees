@@ -57,6 +57,13 @@ was positioned for, by more than the threshold.
 `P_after` is a time-weighted average across the settlement window rather than a
 spot reading, so a single-block price push cannot move it.
 
+The window is fixed: exactly `K` seconds from the swap, however late `settle()`
+is called. The hook keeps a ring buffer of observations per pool (at most one per
+second, 1024 entries, more than `EXPIRY` seconds) and reads the cumulative tick
+as it stood when the window closed. An average that ran on until settlement
+would let whoever settles, the trader included, wait for a moment when it
+happened to read benign.
+
 ### Implementation note
 
 Compare as a ratio using full-precision `mulDiv` rather than converting to log

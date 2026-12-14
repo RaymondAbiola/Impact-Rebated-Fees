@@ -20,9 +20,10 @@ export type Settlement = {
 };
 
 /**
- * The verdict for a settled receipt only exists in its event. driftOf keeps
- * recomputing against the current time, so reading it back later would show a
- * number that had nothing to do with how the escrow was actually paid out.
+ * The verdict for a settled receipt only exists in its event. driftOf freezes
+ * when the window closes, but a receipt that expired goes to the LPs whatever
+ * its drift, and deployments before the fixed window kept recomputing drift
+ * against the current time.
  *
  * The rpc refuses any getLogs span over 10k blocks, so page backwards from the
  * head to the deployment in chunks.

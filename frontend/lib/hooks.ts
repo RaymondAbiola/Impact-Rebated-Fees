@@ -58,8 +58,8 @@ export function useReceipts(count: bigint | undefined, limit = 25) {
         escrowCurrency: rec.escrowCurrency,
         drift,
         ready,
-        // a settled receipt's verdict lives in its event, not in a fresh
-        // driftOf call, which keeps moving after the payout
+        // a settled receipt's verdict lives in its event: an expired receipt
+        // goes to the LPs whatever its drift says
         verdict: settlement
           ? settlement.informed
             ? "informed"

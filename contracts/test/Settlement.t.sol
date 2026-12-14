@@ -7,7 +7,7 @@ import {PoolManager} from "@uniswap/v4-core/src/PoolManager.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
-import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
+import {PoolId, PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {Currency, CurrencyLibrary} from "@uniswap/v4-core/src/types/Currency.sol";
 import {SwapParams, ModifyLiquidityParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
 import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
@@ -24,6 +24,8 @@ import {IImpactRebatedFees} from "../src/interfaces/IImpactRebatedFees.sol";
 import {Params} from "../src/Params.sol";
 
 contract SettlementTest is Test {
+    using PoolIdLibrary for PoolKey;
+
     // low 14 bits must be afterSwap | afterSwapReturnsDelta
     address constant HOOK_ADDR = address(uint160(0x8888 << 144) | uint160(0x44));
     // the refund address named in hookData, deliberately not the router and
@@ -303,6 +305,63 @@ contract SettlementTest is Test {
 
         (,,,,,,, uint128 escrowAmount,) = hook.receipts(0);
         assertGt(spent, uint256(escrowAmount), "attack cost exceeds the escrow it would recover");
+    }
+
+    /// The window is sixty seconds, but settle can be called any time up to
+    /// expiry. If the average kept running until settle, an informed trader
+    /// who fails at sixty seconds could hold off and settle their own receipt
+    /// the moment the running average dipped under the threshold. The verdict
+    /// has to be the one the window closed on.
+    function test_lateSettlementCannotWaitOutTheVerdict() public {
+        _swap(true, -1 ether);
+        (,,,,, int24 tickPost, int56 bookmark, uint128 escrowAmount,) = hook.receipts(0);
+        uint256 swappedAt = block.timestamp;
+
+        vm.warp(block.timestamp + 1);
+        _swap(true, -20 ether);
+
+        vm.warp(swappedAt + Params.SETTLEMENT_WINDOW_SECONDS);
+        (int256 atClose, bool ready) = hook.driftOf(0);
+        assertTrue(ready);
+        assertGt(atClose, int256(uint256(Params.THETA_BPS)), "informed when the window closed");
+
+        // the price swings back hard after the window, then the trader waits
+        vm.warp(block.timestamp + 1);
+        _swap(false, -40 ether);
+        vm.warp(swappedAt + Params.EXPIRY_SECONDS / 2);
+
+        // a running average would by now read benign: the hazard is real
+        int256 elapsed = int256(block.timestamp - swappedAt);
+        int256 runningMean = (int256(hook.currentTickCumulative(key.toId())) - int256(bookmark)) / elapsed;
+        assertLe(int256(tickPost) - runningMean, int256(uint256(Params.THETA_BPS)), "running average reads benign");
+
+        (int256 later,) = hook.driftOf(0);
+        assertEq(later, atClose, "drift frozen at the close of the window");
+
+        uint256 traderBefore = token1.balanceOf(TRADER);
+        vm.prank(TRADER);
+        hook.settle(0);
+        uint256 bounty = uint256(escrowAmount) * Params.BOUNTY_BPS / 10_000;
+        assertEq(token1.balanceOf(TRADER) - traderBefore, bounty, "settling it themselves earns only the bounty");
+    }
+
+    /// Nothing that happens after the window closes changes the drift.
+    function testFuzz_verdictIgnoresTradesAfterTheWindow(uint96 amount, bool zeroForOne, uint16 gap, uint16 wait)
+        public
+    {
+        _swap(true, -1 ether);
+        uint256 swappedAt = block.timestamp;
+        vm.warp(block.timestamp + 7);
+        _swap(true, -3 ether);
+
+        vm.warp(swappedAt + Params.SETTLEMENT_WINDOW_SECONDS + bound(gap, 0, 120));
+        (int256 atClose,) = hook.driftOf(0);
+
+        _swap(zeroForOne, -int256(uint256(bound(amount, 0.01 ether, 40 ether))));
+        vm.warp(block.timestamp + bound(wait, 1, Params.EXPIRY_SECONDS));
+
+        (int256 later,) = hook.driftOf(0);
+        assertEq(later, atClose, "a later trade moved the verdict");
     }
 
     function test_pausedPoolTakesNoEscrow() public {

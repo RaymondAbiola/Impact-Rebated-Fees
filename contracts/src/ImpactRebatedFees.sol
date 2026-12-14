@@ -25,7 +25,19 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     uint256 public nextReceiptId;
     mapping(uint256 receiptId => Receipt) public receipts;
     mapping(address currency => uint256 amount) public escrowed;
-    mapping(PoolId poolId => Observation) public observations;
+    /// Observations kept per pool, at most one per second. Must exceed
+    /// Params.EXPIRY_SECONDS, so the history a receipt is judged on survives
+    /// for as long as the receipt can still be refunded. Here rather than in
+    /// Params because an array length has to be a constant of this contract.
+    uint256 public constant OBSERVATION_CARDINALITY = 1024;
+
+    /// Each pool's price history, one entry per second it traded in, oldest
+    /// overwritten first. Settlement reads the cumulative tick at the exact
+    /// moment a receipt's window closed, which is usually in the past.
+    mapping(PoolId poolId => Observation[OBSERVATION_CARDINALITY]) internal history;
+    /// Total observations ever written for a pool. The newest sits at
+    /// `(count - 1) % OBSERVATION_CARDINALITY`.
+    mapping(PoolId poolId => uint256 count) public observationCount;
     mapping(PoolId poolId => PoolKey) public poolKeys;
 
     address public owner;
@@ -182,21 +194,69 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     /// Advance the pool's cumulative tick to now, then record the new tick.
     /// Same shape as the v3 oracle: cumulative carries the *previous* tick over
     /// the time it was live, so a single block cannot move the average.
+    /// Swaps in the same second share one entry, since no time passed between
+    /// them; that caps the history at one entry per second.
     function _observe(PoolId id, int24 tickPost) internal returns (int56 cumulative) {
-        Observation memory obs = observations[id];
-        cumulative = obs.tickCumulative;
-        if (obs.timestamp != 0) {
-            cumulative += int56(obs.lastTick) * int56(uint56(block.timestamp - obs.timestamp));
+        uint256 count = observationCount[id];
+        if (count != 0) {
+            uint256 slot = (count - 1) % OBSERVATION_CARDINALITY;
+            Observation memory last = history[id][slot];
+            if (last.timestamp == block.timestamp) {
+                history[id][slot].lastTick = tickPost;
+                return last.tickCumulative;
+            }
+            cumulative = _extend(last, block.timestamp);
         }
-        observations[id] =
+        history[id][count % OBSERVATION_CARDINALITY] =
             Observation({timestamp: uint64(block.timestamp), lastTick: tickPost, tickCumulative: cumulative});
+        observationCount[id] = count + 1;
+    }
+
+    /// The most recent observation, in the shape the old single-slot getter had.
+    function observations(PoolId id) external view returns (uint64 timestamp, int24 lastTick, int56 tickCumulative) {
+        uint256 count = observationCount[id];
+        if (count == 0) return (0, 0, 0);
+        Observation memory obs = history[id][(count - 1) % OBSERVATION_CARDINALITY];
+        return (obs.timestamp, obs.lastTick, obs.tickCumulative);
     }
 
     /// Cumulative tick brought forward to the current timestamp.
-    function currentTickCumulative(PoolId id) public view returns (int56) {
-        Observation memory obs = observations[id];
-        if (obs.timestamp == 0) return 0;
-        return obs.tickCumulative + int56(obs.lastTick) * int56(uint56(block.timestamp - obs.timestamp));
+    function currentTickCumulative(PoolId id) public view returns (int56 cumulative) {
+        (cumulative,) = cumulativeAt(id, block.timestamp);
+    }
+
+    /// Cumulative tick as it stood at `target`, which must not be in the
+    /// future. `available` is false when the pool has no history that far
+    /// back, either because it never traded before `target` or because the
+    /// entry has been overwritten. The buffer holds more seconds than a
+    /// receipt can live, so that never happens to a receipt that has not
+    /// expired.
+    function cumulativeAt(PoolId id, uint256 target) public view returns (int56 cumulative, bool available) {
+        uint256 count = observationCount[id];
+        if (count == 0) return (0, false);
+
+        uint256 newest = count - 1;
+        Observation memory obs = history[id][newest % OBSERVATION_CARDINALITY];
+        if (obs.timestamp <= target) return (_extend(obs, target), true);
+
+        uint256 oldest = count > OBSERVATION_CARDINALITY ? count - OBSERVATION_CARDINALITY : 0;
+        obs = history[id][oldest % OBSERVATION_CARDINALITY];
+        if (obs.timestamp > target) return (0, false);
+
+        // entries are in time order: find the last one at or before target.
+        // lo always satisfies timestamp <= target, hi never does
+        uint256 lo = oldest;
+        uint256 hi = newest;
+        while (hi - lo > 1) {
+            uint256 mid = (lo + hi) / 2;
+            if (history[id][mid % OBSERVATION_CARDINALITY].timestamp <= target) lo = mid;
+            else hi = mid;
+        }
+        return (_extend(history[id][lo % OBSERVATION_CARDINALITY], target), true);
+    }
+
+    function _extend(Observation memory obs, uint256 target) private pure returns (int56) {
+        return obs.tickCumulative + int56(obs.lastTick) * int56(uint56(target - obs.timestamp));
     }
 
     function _recordReceipt(Receipt memory receipt, uint128 amount0, uint128 amount1)
@@ -218,16 +278,28 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     }
 
 
-    /// Drift since the swap, in ticks. One tick is 1.0001x, so a tick is within
-    /// a rounding error of a basis point at the sizes we threshold on.
+    /// Drift across the settlement window, in ticks. One tick is 1.0001x, so a
+    /// tick is within a rounding error of a basis point at the sizes we
+    /// threshold on.
+    ///
+    /// The average runs over exactly the window and then stops, however late
+    /// settle is called. If it ran on to the moment of settlement, whoever
+    /// settles could wait for a moment when the average happened to look
+    /// benign. While the window is still open this returns the drift so far.
+    ///
+    /// Returns zero drift if the history has been overwritten, which only
+    /// happens long after expiry, when the verdict no longer depends on drift.
     function driftOf(uint256 receiptId) public view returns (int256 drift, bool ready) {
         Receipt memory r = receipts[receiptId];
         uint256 elapsed = block.timestamp - r.swapTimestamp;
         ready = elapsed >= Params.SETTLEMENT_WINDOW_SECONDS;
-        if (elapsed == 0) return (0, ready);
+        uint256 span = ready ? Params.SETTLEMENT_WINDOW_SECONDS : elapsed;
+        if (span == 0) return (0, ready);
 
-        int256 mean = (int256(currentTickCumulative(PoolId.wrap(r.poolId))) - int256(r.tickCumulative))
-            / int256(elapsed);
+        (int56 closing, bool available) = cumulativeAt(PoolId.wrap(r.poolId), r.swapTimestamp + span);
+        if (!available) return (0, ready);
+
+        int256 mean = (int256(closing) - int256(r.tickCumulative)) / int256(span);
         // acquiring token1 pays off when token1 gets scarcer per token0, ie tick falls
         drift = r.zeroForOne ? int256(r.tickPost) - mean : mean - int256(r.tickPost);
     }

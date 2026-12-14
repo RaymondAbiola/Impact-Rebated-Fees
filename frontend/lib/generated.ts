@@ -55,6 +55,19 @@ export const hookAbi = [
   },
   {
     "type": "function",
+    "name": "OBSERVATION_CARDINALITY",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "afterAddLiquidity",
     "inputs": [
       {
@@ -842,6 +855,35 @@ export const hookAbi = [
   },
   {
     "type": "function",
+    "name": "cumulativeAt",
+    "inputs": [
+      {
+        "name": "id",
+        "type": "bytes32",
+        "internalType": "PoolId"
+      },
+      {
+        "name": "target",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "cumulative",
+        "type": "int56",
+        "internalType": "int56"
+      },
+      {
+        "name": "available",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "currentTickCumulative",
     "inputs": [
       {
@@ -852,7 +894,7 @@ export const hookAbi = [
     ],
     "outputs": [
       {
-        "name": "",
+        "name": "cumulative",
         "type": "int56",
         "internalType": "int56"
       }
@@ -1021,10 +1063,29 @@ export const hookAbi = [
   },
   {
     "type": "function",
-    "name": "observations",
+    "name": "observationCount",
     "inputs": [
       {
         "name": "poolId",
+        "type": "bytes32",
+        "internalType": "PoolId"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "count",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "observations",
+    "inputs": [
+      {
+        "name": "id",
         "type": "bytes32",
         "internalType": "PoolId"
       }
