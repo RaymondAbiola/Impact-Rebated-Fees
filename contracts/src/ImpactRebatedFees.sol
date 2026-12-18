@@ -54,6 +54,7 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
 
     error InvalidHookData();
     error MissingBeneficiary();
+    error UnknownReceipt();
     error InvalidBeneficiary();
     error AlreadySettled();
     error WindowNotElapsed();
@@ -140,20 +141,24 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     {
         if (hookData.length != 0 && hookData.length != 32) revert InvalidHookData();
 
+        // every swap moves the price, deposit or not, so every swap is
+        // recorded. Skipping the exempt ones would judge open receipts on a
+        // price path that never happened
+        PoolId id = key.toId();
+        (, int24 tickPost,,) = poolManager.getSlot0(id);
+        int56 cumulative = _observe(id, tickPost);
+
         (Currency feeCurrency, uint128 swapAmount) = _unspecifiedAmount(key, params, delta);
         feeAmount = uint256(swapAmount) * Params.ESCROW_FEE_BPS / 10_000;
 
         // a receipt that holds less than it costs to settle is worse than no
-        // receipt at all
-        if (paused || feeAmount < minEscrow[Currency.unwrap(feeCurrency)]) return 0;
+        // receipt at all, and one that holds nothing is pure noise
+        if (paused || feeAmount == 0 || feeAmount < minEscrow[Currency.unwrap(feeCurrency)]) return 0;
 
         // resolved only once there is a deposit to refund, so a paused hook
         // never blocks a swap over its hookData
         address beneficiary = _beneficiary(sender, hookData);
-        PoolId id = key.toId();
         if (poolKeys[id].tickSpacing == 0) poolKeys[id] = key;
-        (, int24 tickPost,,) = poolManager.getSlot0(id);
-        int56 cumulative = _observe(id, tickPost);
 
         uint256 receiptId = _recordReceipt(
             Receipt({
@@ -171,11 +176,9 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
             _abs(delta.amount1())
         );
 
-        if (feeAmount != 0) {
-            poolManager.mint(address(this), CurrencyLibrary.toId(feeCurrency), feeAmount);
-            escrowed[Currency.unwrap(feeCurrency)] += feeAmount;
-            emit HookFeeEscrowed(Currency.unwrap(feeCurrency), feeAmount, receiptId);
-        }
+        poolManager.mint(address(this), CurrencyLibrary.toId(feeCurrency), feeAmount);
+        escrowed[Currency.unwrap(feeCurrency)] += feeAmount;
+        emit HookFeeEscrowed(Currency.unwrap(feeCurrency), feeAmount, receiptId);
     }
 
     /// Who gets the refund. `sender` is whichever contract called the
@@ -287,9 +290,14 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     /// settles could wait for a moment when the average happened to look
     /// benign. While the window is still open this returns the drift so far.
     ///
+    /// Rounded up, so `drift > THETA_BPS` holds exactly when the true average
+    /// drift is above the threshold. Rounding down would refund a receipt
+    /// whose average drift was 20.5 ticks.
+    ///
     /// Returns zero drift if the history has been overwritten, which only
     /// happens long after expiry, when the verdict no longer depends on drift.
     function driftOf(uint256 receiptId) public view returns (int256 drift, bool ready) {
+        if (receiptId >= nextReceiptId) revert UnknownReceipt();
         Receipt memory r = receipts[receiptId];
         uint256 elapsed = block.timestamp - r.swapTimestamp;
         ready = elapsed >= Params.SETTLEMENT_WINDOW_SECONDS;
@@ -299,17 +307,22 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
         (int56 closing, bool available) = cumulativeAt(PoolId.wrap(r.poolId), r.swapTimestamp + span);
         if (!available) return (0, ready);
 
-        int256 mean = (int256(closing) - int256(r.tickCumulative)) / int256(span);
+        // how far the price sat from where the swap left it, summed over the
+        // window: tick-seconds, so nothing is lost to division yet
+        int256 displacement = int256(closing) - int256(r.tickCumulative) - int256(r.tickPost) * int256(span);
         // acquiring token1 pays off when token1 gets scarcer per token0, ie tick falls
-        drift = r.zeroForOne ? int256(r.tickPost) - mean : mean - int256(r.tickPost);
+        if (r.zeroForOne) displacement = -displacement;
+
+        drift = displacement / int256(span);
+        if (displacement > 0 && displacement % int256(span) != 0) drift += 1;
     }
 
     function settle(uint256 receiptId) public nonReentrant {
         _settle(receiptId, true);
     }
 
-    /// Skips anything not ready instead of reverting, so one bad id cannot
-    /// take down the whole batch.
+    /// Skips anything unknown, settled or not ready instead of reverting, so
+    /// one bad id cannot take down the whole batch.
     function settleBatch(uint256[] calldata receiptIds) external nonReentrant {
         for (uint256 i; i < receiptIds.length; ++i) {
             _settle(receiptIds[i], false);
@@ -317,6 +330,13 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     }
 
     function _settle(uint256 receiptId, bool strict) private {
+        // an id that was never issued reads as an all-zero receipt that looks
+        // long expired: settling it would write state and emit a settlement
+        // for a swap that never happened
+        if (receiptId >= nextReceiptId) {
+            if (strict) revert UnknownReceipt();
+            return;
+        }
         Receipt storage r = receipts[receiptId];
         if (r.settled) {
             if (strict) revert AlreadySettled();

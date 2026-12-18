@@ -1587,6 +1587,11 @@ export const hookAbi = [
   },
   {
     "type": "error",
+    "name": "UnknownReceipt",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "WindowNotElapsed",
     "inputs": []
   }

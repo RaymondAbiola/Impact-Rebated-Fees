@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, Vm} from "forge-std/Test.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {PoolManager} from "@uniswap/v4-core/src/PoolManager.sol";
 import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {ReplayHarness} from "./Replay.t.sol";
+import {IImpactRebatedFees} from "../src/interfaces/IImpactRebatedFees.sol";
 import {Params} from "../src/Params.sol";
 
 /// The observation buffer behind the fixed settlement window, driven directly
@@ -112,5 +113,76 @@ contract HistoryTest is Test {
         while (j + 1 < n && ts[j + 1] <= target) ++j;
         assertTrue(available);
         assertEq(got, cums[j] + int56(ticks[j]) * int56(uint56(target - ts[j])), "cumulative at target");
+    }
+
+    function _settledVerdict(uint256 id) internal returns (bool informed, int256 drift) {
+        vm.recordLogs();
+        hook.settle(id);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].topics[0] == IImpactRebatedFees.ReceiptSettled.selector) {
+                (informed, drift,,,,) = abi.decode(logs[i].data, (bool, int256, address, uint256, uint256, bool));
+                return (informed, drift);
+            }
+        }
+        revert("no settlement event");
+    }
+
+    /// Opens a receipt at `tickPost`, holds the price at `a` for `split`
+    /// seconds and at `b` for the rest of the window, then closes it.
+    function _window(int24 tickPost, int24 a, int24 b, uint256 split, bool zeroForOne) internal {
+        vm.warp(START);
+        int56 cum = hook.observe(POOL, tickPost);
+        hook.seed(0, POOL, uint64(START), tickPost, cum, zeroForOne);
+        hook.observe(POOL, a); // same second: the window starts at a
+        vm.warp(START + split);
+        hook.observe(POOL, b);
+        vm.warp(START + Params.SETTLEMENT_WINDOW_SECONDS);
+    }
+
+    /// Half the window at +20, half at +21: the average is 20.5 ticks, above
+    /// the threshold. Truncating it to 20 used to refund this.
+    function test_halfATickAboveTheThresholdIsInformed() public {
+        _window(100, 120, 121, 30, false);
+        (int256 drift,) = hook.driftOf(0);
+        assertEq(drift, 21, "20.5 rounds up");
+        (bool informed,) = _settledVerdict(0);
+        assertTrue(informed);
+    }
+
+    function test_halfATickAboveTheThresholdIsInformedBelowZero() public {
+        _window(-100, -120, -121, 30, true);
+        (bool informed, int256 drift) = _settledVerdict(0);
+        assertEq(drift, 21);
+        assertTrue(informed);
+    }
+
+    function test_exactlyAtTheThresholdIsBenign() public {
+        _window(-100, -80, -80, 30, false);
+        (bool informed, int256 drift) = _settledVerdict(0);
+        assertEq(drift, 20);
+        assertFalse(informed, "the rule is strictly above");
+    }
+
+    /// The verdict is the exact rational comparison, whatever the ticks' sign,
+    /// the direction, or where in the window the price moved.
+    function testFuzz_verdictMatchesTheExactAverage(int24 tickPost, int24 a, int24 b, uint256 split, bool zeroForOne)
+        public
+    {
+        tickPost = int24(bound(int256(tickPost), -800_000, 800_000));
+        a = int24(bound(int256(a), int256(tickPost) - 60, int256(tickPost) + 60));
+        b = int24(bound(int256(b), int256(tickPost) - 60, int256(tickPost) + 60));
+        split = bound(split, 1, Params.SETTLEMENT_WINDOW_SECONDS - 1);
+
+        _window(tickPost, a, b, split, zeroForOne);
+
+        int256 span = int256(Params.SETTLEMENT_WINDOW_SECONDS);
+        int256 above = int256(a) * int256(split) + int256(b) * (span - int256(split)) - int256(tickPost) * span;
+        int256 displacement = zeroForOne ? -above : above;
+        bool expected = displacement > int256(uint256(Params.THETA_BPS)) * span;
+
+        (bool informed, int256 drift) = _settledVerdict(0);
+        assertEq(informed, expected, "verdict");
+        assertEq(drift > int256(uint256(Params.THETA_BPS)), expected, "the reported drift agrees with the verdict");
     }
 }
