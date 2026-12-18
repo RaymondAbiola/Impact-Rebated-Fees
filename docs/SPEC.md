@@ -87,6 +87,23 @@ Anyone can call `settle(id)`, or `settleBatch(ids)`, once the window has closed.
   `settleBatch` skips such ids, so one bad id cannot take down the batch.
 - A receipt left unsettled for `EXPIRY` defaults to the LPs.
 
+**Settlement never fails because of a payment.** Paying a receipt calls out to
+the beneficiary, the settler, the token and the pool, and any of them can fail:
+a contract that rejects ETH, a blocklisted address, a pool with no liquidity in
+range to donate to. The payment runs in its own call, with gas held back, and if
+it reverts the receipt is paid with calls that cannot fail:
+
+- the refund and the bounty are transferred as ERC-6909 claims on the
+  PoolManager, redeemable for the token at any time (`PaidAsClaim`);
+- the donation is queued in `pendingDonations[pool][currency]` and stays counted
+  in `escrowed` (`DonationQueued`). Anyone can call `flushDonations(pool,
+  currency)` once the pool has liquidity in range; it reverts, leaving the queue
+  intact, while it still has none.
+
+Whoever settles can push a receipt onto the claims path, for example by sending
+too little gas for the token transfer. That costs the trader convenience, never
+value, and earns the settler nothing extra.
+
 ## Parameters
 
 Locked by `analysis/economics.py`. These live in
@@ -148,8 +165,11 @@ beneficiary. Explicit `hookData` wins over a trusted router.
 The test suite has to hold these:
 
 - `escrowed[currency]` equals the hook's ERC-6909 claims in that currency
+- `escrowed[currency]` equals the deposits on open receipts plus queued
+  donations in that currency, counted from the receipts themselves
 - a receipt settles at most once, and only a receipt that was issued
-- every receipt has a settlement path, including after expiry
+- every receipt has a settlement path, including after expiry, with no
+  liquidity in range, and whatever the recipients or the token do
 - refund never exceeds what was escrowed for that swap
 - the hook never touches the pool fee
 - trades after a receipt's window closes never change its verdict

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
+import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
+
 interface IImpactRebatedFees {
     /// Snapshot of a pool's price history. One slot.
     struct Observation {
@@ -33,7 +35,26 @@ interface IImpactRebatedFees {
         bool zeroForOne
     );
 
+    /// One settlement's money movements, carried through PoolManager.unlock.
+    struct Payment {
+        PoolId poolId;
+        address currency;
+        uint256 donation;
+        address refundTo;
+        uint256 refund;
+        address keeper;
+        uint256 bounty;
+    }
+
     event TrustedRouterSet(address indexed router, bool trusted);
+
+    /// A refund or bounty paid as an ERC-6909 claim because the token transfer failed.
+    event PaidAsClaim(uint256 indexed receiptId, address indexed recipient, address currency, uint256 amount);
+
+    /// A donation queued because the pool had no liquidity in range to receive it.
+    event DonationQueued(bytes32 indexed poolId, address indexed currency, uint256 amount, uint256 indexed receiptId);
+
+    event DonationsFlushed(bytes32 indexed poolId, address indexed currency, uint256 amount);
 
     event HookFeeEscrowed(address indexed currency, uint256 amount, uint256 indexed receiptId);
 
