@@ -54,9 +54,15 @@ def build(rows):
         settle_at = t + WINDOW
         if settle_at > series[-1][0]:
             break
-        mean = (cumulative_at(settle_at) - snap[t]) // (settle_at - t)
+        span = settle_at - t
+        # tick-seconds above where the swap left the price, as the contract
+        # sums it, so nothing is lost to division before the comparison
+        above = cumulative_at(settle_at) - snap[t] - tick * span
         for zero_for_one in (True, False):
-            drift = (tick - mean) if zero_for_one else (mean - tick)
+            displacement = -above if zero_for_one else above
+            # rounded up, as the contract does, so drift > THETA exactly when
+            # the true average drift is above THETA
+            drift = -((-displacement) // span)
             cases.append({
                 "swapTimestamp": t, "tickPost": tick, "zeroForOne": zero_for_one,
                 "settleAt": settle_at, "expectedDrift": drift,

@@ -7,6 +7,7 @@ import {PoolManager} from "@uniswap/v4-core/src/PoolManager.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
+import {PoolId, PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {Currency, CurrencyLibrary} from "@uniswap/v4-core/src/types/Currency.sol";
 import {SwapParams, ModifyLiquidityParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
@@ -16,17 +17,42 @@ import {ImpactRebatedFees} from "../src/ImpactRebatedFees.sol";
 import {Params} from "../src/Params.sol";
 
 contract Handler is Test {
+    using PoolIdLibrary for PoolKey;
+
     PoolSwapTest immutable swapRouter;
+    PoolModifyLiquidityTest immutable liqRouter;
     ImpactRebatedFees immutable hook;
     PoolKey key;
 
     uint256 public settledCount;
+    uint256 public flushCount;
     mapping(uint256 => bool) public seenSettled;
+    // the pool's only liquidity, so the fuzzer can empty it and hit the
+    // donation queue
+    bool public providing;
 
-    constructor(PoolSwapTest _router, ImpactRebatedFees _hook, PoolKey memory _key) {
+    constructor(PoolSwapTest _router, PoolModifyLiquidityTest _liq, ImpactRebatedFees _hook, PoolKey memory _key) {
         swapRouter = _router;
+        liqRouter = _liq;
         hook = _hook;
         key = _key;
+    }
+
+    function _position(bool add) internal pure returns (ModifyLiquidityParams memory) {
+        return ModifyLiquidityParams({
+            tickLower: -60000, tickUpper: 60000, liquidityDelta: add ? int256(5000 ether) : -int256(5000 ether), salt: 0
+        });
+    }
+
+    function toggleLiquidity() public {
+        liqRouter.modifyLiquidity(key, _position(!providing), "");
+        providing = !providing;
+    }
+
+    function flush(bool currency1) external {
+        try hook.flushDonations(key.toId(), Currency.unwrap(currency1 ? key.currency1 : key.currency0)) {
+            flushCount++;
+        } catch {}
     }
 
     function swap(uint256 seed, uint96 amount) external {
@@ -51,9 +77,10 @@ contract Handler is Test {
     function settleOne(uint256 seed) external {
         uint256 n = hook.nextReceiptId();
         if (n == 0) return;
+        // settled ids are retried on purpose: a second payout must be impossible
         uint256 id = seed % n;
-        if (seenSettled[id]) return;
         try hook.settle(id) {
+            assertFalse(seenSettled[id], "settled twice");
             seenSettled[id] = true;
             settledCount++;
         } catch {}
@@ -68,6 +95,7 @@ contract InvariantTest is Test {
     Handler handler;
     MockERC20 token0;
     MockERC20 token1;
+    PoolKey key;
 
     function setUp() public {
         manager = new PoolManager(address(this));
@@ -81,7 +109,7 @@ contract InvariantTest is Test {
         PoolSwapTest swapRouter = new PoolSwapTest(manager);
         PoolModifyLiquidityTest liqRouter = new PoolModifyLiquidityTest(manager);
 
-        PoolKey memory key = PoolKey({
+        key = PoolKey({
             currency0: Currency.wrap(address(token0)),
             currency1: Currency.wrap(address(token1)),
             fee: 500,
@@ -89,23 +117,18 @@ contract InvariantTest is Test {
             hooks: IHooks(HOOK_ADDR)
         });
 
-        token0.mint(address(this), 1_000_000 ether);
-        token1.mint(address(this), 1_000_000 ether);
-        token0.approve(address(liqRouter), type(uint256).max);
-        token1.approve(address(liqRouter), type(uint256).max);
-
         manager.initialize(key, TickMath.getSqrtPriceAtTick(0));
-        liqRouter.modifyLiquidity(
-            key, ModifyLiquidityParams({tickLower: -60000, tickUpper: 60000, liquidityDelta: 5000 ether, salt: 0}), ""
-        );
 
-        handler = new Handler(swapRouter, hook, key);
-        token0.mint(address(handler), 1_000_000 ether);
-        token1.mint(address(handler), 1_000_000 ether);
+        handler = new Handler(swapRouter, liqRouter, hook, key);
+        token0.mint(address(handler), 10_000_000 ether);
+        token1.mint(address(handler), 10_000_000 ether);
         vm.startPrank(address(handler));
         token0.approve(address(swapRouter), type(uint256).max);
         token1.approve(address(swapRouter), type(uint256).max);
+        token0.approve(address(liqRouter), type(uint256).max);
+        token1.approve(address(liqRouter), type(uint256).max);
         vm.stopPrank();
+        handler.toggleLiquidity();
 
         targetContract(address(handler));
     }
@@ -124,6 +147,24 @@ contract InvariantTest is Test {
         );
     }
 
+    /// Counted from the receipts themselves rather than from the hook's own
+    /// ledger: every open receipt's deposit plus every queued donation, and
+    /// nothing else, is what the hook says it holds.
+    function invariant_escrowEqualsEveryLiability() public view {
+        _assertLiabilities(address(token0));
+        _assertLiabilities(address(token1));
+    }
+
+    function _assertLiabilities(address currency) internal view {
+        uint256 owed = hook.pendingDonations(PoolIdLibrary.toId(key), currency);
+        uint256 n = hook.nextReceiptId();
+        for (uint256 i; i < n; ++i) {
+            (,,,, bool settled,,, uint128 escrowAmount, address escrowCurrency) = hook.receipts(i);
+            if (!settled && escrowCurrency == currency) owed += escrowAmount;
+        }
+        assertEq(hook.escrowed(currency), owed, "escrow does not match open liabilities");
+    }
+
     /// Guards against the invariants passing over a dead pool. Deterministic
     /// rather than an afterInvariant hook, because the fuzzer is free to
     /// produce a short sequence where every call reverts and that is not a bug.
@@ -135,6 +176,26 @@ contract InvariantTest is Test {
         handler.advance(uint32(Params.SETTLEMENT_WINDOW_SECONDS + 1));
         handler.settleOne(0);
         assertGt(handler.settledCount(), 0, "handler cannot settle");
+    }
+
+    /// And that the handler can reach the donation queue and drain it, so the
+    /// liability invariant is checked with queued donations in play.
+    function test_handlerReachesTheDonationQueue() public {
+        handler.swap(0, 1 ether); // zeroForOne exact input: deposit in token1
+        handler.toggleLiquidity(); // nobody in range now
+        for (uint256 i; i < 4; ++i) {
+            handler.advance(uint32(Params.SETTLEMENT_WINDOW_SECONDS * 3));
+        }
+        handler.settleOne(0); // expired, informed, nowhere to donate
+        assertGt(hook.pendingDonations(PoolIdLibrary.toId(key), address(token1)), 0, "donation not queued");
+        invariant_escrowEqualsEveryLiability();
+
+        handler.toggleLiquidity();
+        handler.flush(true);
+        assertEq(handler.flushCount(), 1, "flush did not go through");
+        assertEq(hook.pendingDonations(PoolIdLibrary.toId(key), address(token1)), 0);
+        invariant_escrowEqualsEveryLiability();
+        invariant_escrowIsFullyBacked();
     }
 
     /// A settled receipt stays settled and never pays out twice.

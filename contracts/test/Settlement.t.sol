@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, Vm} from "forge-std/Test.sol";
 import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
 import {PoolManager} from "@uniswap/v4-core/src/PoolManager.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
@@ -12,6 +12,7 @@ import {Currency, CurrencyLibrary} from "@uniswap/v4-core/src/types/Currency.sol
 import {SwapParams, ModifyLiquidityParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
 import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
+import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 import {PoolModifyLiquidityTest} from "@uniswap/v4-core/src/test/PoolModifyLiquidityTest.sol";
 import {CustomRevert} from "@uniswap/v4-core/src/libraries/CustomRevert.sol";
@@ -25,6 +26,7 @@ import {Params} from "../src/Params.sol";
 
 contract SettlementTest is Test {
     using PoolIdLibrary for PoolKey;
+    using StateLibrary for IPoolManager;
 
     // low 14 bits must be afterSwap | afterSwapReturnsDelta
     address constant HOOK_ADDR = address(uint160(0x8888 << 144) | uint160(0x44));
@@ -93,6 +95,15 @@ contract SettlementTest is Test {
         );
     }
 
+    function _tick() internal view returns (int24 tick) {
+        (, tick,,) = IPoolManager(address(manager)).getSlot0(key.toId());
+    }
+
+    function _ceilDiv(int256 a, int256 b) internal pure returns (int256 q) {
+        q = a / b;
+        if (a > 0 && a % b != 0) q += 1;
+    }
+
     /// The PoolManager wraps whatever the hook reverts with.
     function _expectHookRevert(bytes4 selector) internal {
         vm.expectRevert(
@@ -117,6 +128,65 @@ contract SettlementTest is Test {
         assertGt(escrowAmount, 0, "escrow taken");
         assertEq(hook.escrowed(address(token1)), escrowAmount, "escrow tracked");
         assertEq(manager.balanceOf(address(hook), CurrencyLibrary.toId(Currency.wrap(address(token1)))), escrowAmount);
+    }
+
+    /// Exact output: the unspecified side is the input, so the hook charges on
+    /// top of what the pool needs and the trader pays both.
+    function testFuzz_exactOutputEscrowsTwentyFiveBpsOfInput(uint96 amount, bool zeroForOne) public {
+        int256 amt = int256(uint256(bound(amount, 0.001 ether, 5 ether)));
+        BalanceDelta delta = _swap(zeroForOne, amt);
+
+        (,,,,,,, uint128 escrowAmount, address escrowCurrency) = hook.receipts(0);
+        int128 paid = zeroForOne ? delta.amount0() : delta.amount1();
+        assertLt(paid, 0, "trader paid input");
+        assertEq(escrowCurrency, zeroForOne ? address(token0) : address(token1), "escrow sits in the input token");
+
+        uint256 poolInput = uint256(uint128(-paid)) - escrowAmount;
+        assertApproxEqAbs(escrowAmount, poolInput * Params.ESCROW_FEE_BPS / 10_000, 1, "escrow rate");
+    }
+
+    /// A swap that takes no deposit still moves the price. Open receipts have
+    /// to be judged on where it actually went, not on where the last swap
+    /// that paid a deposit left it.
+    function testFuzz_exemptSwapsStillCountTowardTheWindow(bool viaPause, bool zeroForOne) public {
+        _swap(zeroForOne, -1 ether);
+        (,,,,, int24 tickPost,,,) = hook.receipts(0);
+        uint256 swappedAt = block.timestamp;
+
+        if (viaPause) hook.setPaused(true);
+        else hook.setMinEscrow(zeroForOne ? address(token1) : address(token0), type(uint128).max);
+
+        vm.warp(swappedAt + 1);
+        _swapWith(zeroForOne, -20 ether, "");
+        assertEq(hook.nextReceiptId(), 1, "the exempt swap wrote no receipt");
+        int24 moved = _tick();
+
+        // one second where the first swap left the price, the rest where the
+        // exempt swap moved it
+        vm.warp(swappedAt + Params.SETTLEMENT_WINDOW_SECONDS);
+        int256 displacement = (int256(moved) - int256(tickPost)) * int256(Params.SETTLEMENT_WINDOW_SECONDS - 1);
+        if (zeroForOne) displacement = -displacement;
+
+        (int256 drift,) = hook.driftOf(0);
+        assertEq(drift, _ceilDiv(displacement, int256(Params.SETTLEMENT_WINDOW_SECONDS)), "drift follows the real path");
+        assertGt(drift, int256(uint256(Params.THETA_BPS)), "and the move it would have missed is informed");
+    }
+
+    /// 25 bps of anything under 400 units rounds to nothing.
+    function test_zeroFeeSwapWritesNoReceiptAndNeedsNoBeneficiary() public {
+        _swapWith(true, -399, "");
+        assertEq(hook.nextReceiptId(), 0, "no receipt for a zero deposit");
+        assertEq(hook.observationCount(key.toId()), 1, "the price was still recorded");
+
+        _swap(true, -399);
+        assertEq(hook.nextReceiptId(), 0, "not even when a beneficiary is named");
+    }
+
+    function test_unknownReceiptCannotBeSettledOrRead() public {
+        vm.expectRevert(ImpactRebatedFees.UnknownReceipt.selector);
+        hook.settle(0);
+        vm.expectRevert(ImpactRebatedFees.UnknownReceipt.selector);
+        hook.driftOf(0);
     }
 
     function test_settleBeforeWindowReverts() public {
@@ -469,9 +539,19 @@ contract SettlementTest is Test {
         uint256[] memory ids = new uint256[](2);
         ids[0] = 0;
         ids[1] = 999; // never existed
+        vm.recordLogs();
         hook.settleBatch(ids);
 
         (,,,, bool settled,,,,) = hook.receipts(0);
         assertTrue(settled);
+        (,,,, bool phantom,,,,) = hook.receipts(999);
+        assertFalse(phantom, "an id never issued was marked settled");
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 settlements;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].topics[0] == IImpactRebatedFees.ReceiptSettled.selector) settlements++;
+        }
+        assertEq(settlements, 1, "a settlement event for a receipt that does not exist");
     }
 }

@@ -18,6 +18,7 @@ contract ReplayHarness is ImpactRebatedFees {
     }
 
     function seed(uint256 id, PoolId poolId, uint64 ts, int24 tickPost, int56 cum, bool zeroForOne) external {
+        if (id >= nextReceiptId) nextReceiptId = id + 1;
         receipts[id] = Receipt({
             poolId: PoolId.unwrap(poolId),
             beneficiary: address(0xBEEF),
@@ -94,7 +95,7 @@ contract ReplayTest is Test {
             vm.warp(base + seriesTs[i]);
         }
 
-        assertGt(checked, 20, "not enough cases exercised");
+        assertEq(checked, caseTs.length, "every case checked exactly once");
         emit log_named_uint("cases cross-checked", checked);
     }
 }

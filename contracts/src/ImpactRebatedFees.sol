@@ -24,7 +24,12 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
 
     uint256 public nextReceiptId;
     mapping(uint256 receiptId => Receipt) public receipts;
+    /// Claims the hook holds and owes, per currency: deposits on open receipts
+    /// plus donations waiting for liquidity.
     mapping(address currency => uint256 amount) public escrowed;
+    /// Donations that could not be made at settlement because the pool had no
+    /// liquidity in range. Still the LPs' money; anyone can flush it later.
+    mapping(PoolId poolId => mapping(address currency => uint256 amount)) public pendingDonations;
     /// Observations kept per pool, at most one per second. Must exceed
     /// Params.EXPIRY_SECONDS, so the history a receipt is judged on survives
     /// for as long as the receipt can still be refunded. Here rather than in
@@ -54,6 +59,12 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
 
     error InvalidHookData();
     error MissingBeneficiary();
+    error UnknownReceipt();
+    error NothingToFlush();
+
+    /// Kept back from each settlement's payment call, so the fallback can
+    /// still run however much gas a recipient burns.
+    uint256 internal constant FALLBACK_GAS = 150_000;
     error InvalidBeneficiary();
     error AlreadySettled();
     error WindowNotElapsed();
@@ -140,20 +151,24 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     {
         if (hookData.length != 0 && hookData.length != 32) revert InvalidHookData();
 
+        // every swap moves the price, deposit or not, so every swap is
+        // recorded. Skipping the exempt ones would judge open receipts on a
+        // price path that never happened
+        PoolId id = key.toId();
+        (, int24 tickPost,,) = poolManager.getSlot0(id);
+        int56 cumulative = _observe(id, tickPost);
+
         (Currency feeCurrency, uint128 swapAmount) = _unspecifiedAmount(key, params, delta);
         feeAmount = uint256(swapAmount) * Params.ESCROW_FEE_BPS / 10_000;
 
         // a receipt that holds less than it costs to settle is worse than no
-        // receipt at all
-        if (paused || feeAmount < minEscrow[Currency.unwrap(feeCurrency)]) return 0;
+        // receipt at all, and one that holds nothing is pure noise
+        if (paused || feeAmount == 0 || feeAmount < minEscrow[Currency.unwrap(feeCurrency)]) return 0;
 
         // resolved only once there is a deposit to refund, so a paused hook
         // never blocks a swap over its hookData
         address beneficiary = _beneficiary(sender, hookData);
-        PoolId id = key.toId();
         if (poolKeys[id].tickSpacing == 0) poolKeys[id] = key;
-        (, int24 tickPost,,) = poolManager.getSlot0(id);
-        int56 cumulative = _observe(id, tickPost);
 
         uint256 receiptId = _recordReceipt(
             Receipt({
@@ -171,11 +186,9 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
             _abs(delta.amount1())
         );
 
-        if (feeAmount != 0) {
-            poolManager.mint(address(this), CurrencyLibrary.toId(feeCurrency), feeAmount);
-            escrowed[Currency.unwrap(feeCurrency)] += feeAmount;
-            emit HookFeeEscrowed(Currency.unwrap(feeCurrency), feeAmount, receiptId);
-        }
+        poolManager.mint(address(this), CurrencyLibrary.toId(feeCurrency), feeAmount);
+        escrowed[Currency.unwrap(feeCurrency)] += feeAmount;
+        emit HookFeeEscrowed(Currency.unwrap(feeCurrency), feeAmount, receiptId);
     }
 
     /// Who gets the refund. `sender` is whichever contract called the
@@ -287,9 +300,14 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     /// settles could wait for a moment when the average happened to look
     /// benign. While the window is still open this returns the drift so far.
     ///
+    /// Rounded up, so `drift > THETA_BPS` holds exactly when the true average
+    /// drift is above the threshold. Rounding down would refund a receipt
+    /// whose average drift was 20.5 ticks.
+    ///
     /// Returns zero drift if the history has been overwritten, which only
     /// happens long after expiry, when the verdict no longer depends on drift.
     function driftOf(uint256 receiptId) public view returns (int256 drift, bool ready) {
+        if (receiptId >= nextReceiptId) revert UnknownReceipt();
         Receipt memory r = receipts[receiptId];
         uint256 elapsed = block.timestamp - r.swapTimestamp;
         ready = elapsed >= Params.SETTLEMENT_WINDOW_SECONDS;
@@ -299,17 +317,22 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
         (int56 closing, bool available) = cumulativeAt(PoolId.wrap(r.poolId), r.swapTimestamp + span);
         if (!available) return (0, ready);
 
-        int256 mean = (int256(closing) - int256(r.tickCumulative)) / int256(span);
+        // how far the price sat from where the swap left it, summed over the
+        // window: tick-seconds, so nothing is lost to division yet
+        int256 displacement = int256(closing) - int256(r.tickCumulative) - int256(r.tickPost) * int256(span);
         // acquiring token1 pays off when token1 gets scarcer per token0, ie tick falls
-        drift = r.zeroForOne ? int256(r.tickPost) - mean : mean - int256(r.tickPost);
+        if (r.zeroForOne) displacement = -displacement;
+
+        drift = displacement / int256(span);
+        if (displacement > 0 && displacement % int256(span) != 0) drift += 1;
     }
 
     function settle(uint256 receiptId) public nonReentrant {
         _settle(receiptId, true);
     }
 
-    /// Skips anything not ready instead of reverting, so one bad id cannot
-    /// take down the whole batch.
+    /// Skips anything unknown, settled or not ready instead of reverting, so
+    /// one bad id cannot take down the whole batch.
     function settleBatch(uint256[] calldata receiptIds) external nonReentrant {
         for (uint256 i; i < receiptIds.length; ++i) {
             _settle(receiptIds[i], false);
@@ -317,6 +340,13 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
     }
 
     function _settle(uint256 receiptId, bool strict) private {
+        // an id that was never issued reads as an all-zero receipt that looks
+        // long expired: settling it would write state and emit a settlement
+        // for a swap that never happened
+        if (receiptId >= nextReceiptId) {
+            if (strict) revert UnknownReceipt();
+            return;
+        }
         Receipt storage r = receipts[receiptId];
         if (r.settled) {
             if (strict) revert AlreadySettled();
@@ -345,40 +375,106 @@ contract ImpactRebatedFees is BaseHook, IImpactRebatedFees, IUnlockCallback {
             bounty = amount * Params.BOUNTY_BPS / 10_000;
             payout = amount - bounty;
             escrowed[currency] -= amount;
-            poolManager.unlock(
-                abi.encode(receiptId, informed, currency, payout, bounty, beneficiary, msg.sender)
-            );
+            _pay(receiptId, PoolId.wrap(r.poolId), informed, currency, payout, bounty, beneficiary, msg.sender);
         }
 
         emit ReceiptSettled(receiptId, beneficiary, informed, drift, currency, payout, bounty, expired);
     }
 
+    /// Pays a settled receipt in tokens if it can, and never lets the payment
+    /// block settlement if it cannot.
+    ///
+    /// The token path calls out to the beneficiary, the keeper, the token and
+    /// the pool, and any of them can fail: a contract that rejects ETH, a
+    /// blocklisted address, a pool with no liquidity in range to donate to.
+    /// A revert there rolls the whole payment back, and the receipt is paid
+    /// instead with calls that cannot fail: refund and bounty as ERC-6909
+    /// claims on the PoolManager, which the holder can redeem for the token
+    /// whenever they like, and the donation queued for flushDonations.
+    function _pay(
+        uint256 receiptId,
+        PoolId poolId,
+        bool informed,
+        address currency,
+        uint256 payout,
+        uint256 bounty,
+        address beneficiary,
+        address keeper
+    ) private {
+        Payment memory p = Payment({
+            poolId: poolId,
+            currency: currency,
+            donation: informed ? payout : 0,
+            refundTo: beneficiary,
+            refund: informed ? 0 : payout,
+            keeper: keeper,
+            bounty: bounty
+        });
+
+        uint256 available = gasleft();
+        uint256 forward = available > FALLBACK_GAS ? available - FALLBACK_GAS : 0;
+        try poolManager.unlock{gas: forward}(abi.encode(p)) {
+            return;
+        } catch {}
+
+        uint256 id = CurrencyLibrary.toId(Currency.wrap(currency));
+        if (p.donation != 0) {
+            pendingDonations[poolId][currency] += p.donation;
+            // still held, now owed to the pool's LPs rather than to a receipt
+            escrowed[currency] += p.donation;
+            emit DonationQueued(PoolId.unwrap(poolId), currency, p.donation, receiptId);
+        }
+        if (p.refund != 0) {
+            poolManager.transfer(beneficiary, id, p.refund);
+            emit PaidAsClaim(receiptId, beneficiary, currency, p.refund);
+        }
+        if (bounty != 0) {
+            poolManager.transfer(keeper, id, bounty);
+            emit PaidAsClaim(receiptId, keeper, currency, bounty);
+        }
+    }
+
+    /// Donates whatever a pool's settlements had to queue while it had no
+    /// liquidity in range. Anyone may call it; the money only ever goes to the
+    /// pool's LPs. Reverts, leaving the queue intact, if there is still no
+    /// liquidity to receive it.
+    function flushDonations(PoolId poolId, address currency) external nonReentrant {
+        uint256 amount = pendingDonations[poolId][currency];
+        if (amount == 0) revert NothingToFlush();
+
+        pendingDonations[poolId][currency] = 0;
+        escrowed[currency] -= amount;
+        poolManager.unlock(
+            abi.encode(
+                Payment({
+                    poolId: poolId,
+                    currency: currency,
+                    donation: amount,
+                    refundTo: address(0),
+                    refund: 0,
+                    keeper: address(0),
+                    bounty: 0
+                })
+            )
+        );
+        emit DonationsFlushed(PoolId.unwrap(poolId), currency, amount);
+    }
+
     function unlockCallback(bytes calldata data) external override returns (bytes memory) {
         if (msg.sender != address(poolManager)) revert NotPoolManager();
-        (
-            uint256 receiptId,
-            bool informed,
-            address currency,
-            uint256 payout,
-            uint256 bounty,
-            address beneficiary,
-            address keeper
-        ) = abi.decode(data, (uint256, bool, address, uint256, uint256, address, address));
+        Payment memory p = abi.decode(data, (Payment));
 
-        Currency c = Currency.wrap(currency);
+        Currency c = Currency.wrap(p.currency);
         // burning the claim turns the escrow back into a credit we can spend
-        poolManager.burn(address(this), CurrencyLibrary.toId(c), payout + bounty);
+        poolManager.burn(address(this), CurrencyLibrary.toId(c), p.donation + p.refund + p.bounty);
 
-        if (payout != 0) {
-            if (informed) {
-                PoolKey memory key = poolKeys[PoolId.wrap(receipts[receiptId].poolId)];
-                bool isZero = Currency.unwrap(key.currency0) == currency;
-                poolManager.donate(key, isZero ? payout : 0, isZero ? 0 : payout, "");
-            } else {
-                poolManager.take(c, beneficiary, payout);
-            }
+        if (p.donation != 0) {
+            PoolKey memory key = poolKeys[p.poolId];
+            bool isZero = Currency.unwrap(key.currency0) == p.currency;
+            poolManager.donate(key, isZero ? p.donation : 0, isZero ? 0 : p.donation, "");
         }
-        if (bounty != 0) poolManager.take(c, keeper, bounty);
+        if (p.refund != 0) poolManager.take(c, p.refundTo, p.refund);
+        if (p.bounty != 0) poolManager.take(c, p.keeper, p.bounty);
         return "";
     }
 
